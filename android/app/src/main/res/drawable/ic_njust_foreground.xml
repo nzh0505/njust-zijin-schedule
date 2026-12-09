@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle inner lavender halo -->
+    <path
+        android:fillColor="#22FFFFFF"
+        android:pathData="M54,18a36,36 0 1,0 0,72a36,36 0 1,0 0,-72z" />
+    <!-- Calendar body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,34h46c3.3,0 6,2.7 6,6v33c0,3.3 -2.7,6 -6,6H31c-3.3,0 -6,-2.7 -6,-6V40C25,36.7 27.7,34 31,34z" />
+    <!-- Calendar top bar -->
+    <path
+        android:fillColor="#E9D5FF"
+        android:pathData="M31,34h46c3.3,0 6,2.7 6,6v7H25v-7C25,36.7 27.7,34 31,34z" />
+    <!-- Calendar binding rings -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M38,28h5c1.1,0 2,0.9 2,2v8c0,1.1 -0.9,2 -2,2h-5c-1.1,0 -2,-0.9 -2,-2v-8C36,28.9 36.9,28 38,28z" />
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M65,28h5c1.1,0 2,0.9 2,2v8c0,1.1 -0.9,2 -2,2h-5c-1.1,0 -2,-0.9 -2,-2v-8C63,28.9 63.9,28 65,28z" />
+    <!-- Schedule blocks -->
+    <path
+        android:fillColor="#7C3AED"
+        android:pathData="M32,53h19c1.1,0 2,0.9 2,2v6c0,1.1 -0.9,2 -2,2H32c-1.1,0 -2,-0.9 -2,-2v-6C30,53.9 30.9,53 32,53z" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M57,53h19c1.1,0 2,0.9 2,2v6c0,1.1 -0.9,2 -2,2H57c-1.1,0 -2,-0.9 -2,-2v-6C55,53.9 55.9,53 57,53z" />
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M32,66h12c1.1,0 2,0.9 2,2v4c0,1.1 -0.9,2 -2,2H32c-1.1,0 -2,-0.9 -2,-2v-4C30,66.9 30.9,66 32,66z" />
+    <path
+        android:fillColor="#5B2A86"
+        android:pathData="M50,66h26c1.1,0 2,0.9 2,2v4c0,1.1 -0.9,2 -2,2H50c-1.1,0 -2,-0.9 -2,-2v-4C48,66.9 48.9,66 50,66z" />
+</vector>

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">紫金课表·南理工</string>
+    <string name="title_activity_main">紫金课表·南理工</string>
+    <string name="package_name">cn.edu.njust.zijinschedule</string>
+    <string name="custom_url_scheme">cn.edu.njust.zijinschedule</string>
+</resources>
