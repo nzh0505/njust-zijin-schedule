@@ -603,7 +603,7 @@ export const ProfileSettingsView: React.FC<ProfileSettingsViewProps> = ({
         </button>
 
         <p className="text-center text-[10px] pb-3" style={{ color: theme.textSecondary }}>
-          紫金课表 · 南京理工大学定制版 v2.1.0 · 进德修业 志道鼎新
+          紫金课表 · 南京理工大学定制版 v2.1.1 · 进德修业 志道鼎新
         </p>
       </div>
 

@@ -132,8 +132,10 @@ export default function App() {
   const [showReauthPassword, setShowReauthPassword] = useState(false);
   const [reauthSubmitting, setReauthSubmitting] = useState(false);
   const [reauthError, setReauthError] = useState<string | null>(null);
+  const [reauthNeedWebView, setReauthNeedWebView] = useState(false);
 
   const lastBgCheckRef = useRef<number>(0);
+  const isSyncingRef = useRef<boolean>(false);
   const coursesRef = useRef<Course[]>(courses);
   coursesRef.current = courses;
   const examsRef = useRef<ExamItem[]>(exams);
@@ -201,6 +203,20 @@ export default function App() {
       let latestGradeCount = gradesRef.current.length;
 
       if (res.html && res.html.includes('kbtable')) {
+        // Auto-update termName when bkjw switches to a new academic semester (e.g., 2026-2027-2)
+        const termSel = res.html.match(/<select[^>]*name="xnxq01id"[^>]*>([\s\S]*?)<\/select>/i)?.[1] || '';
+        const detectedTermCode =
+          termSel.match(/<option[^>]*selected[^>]*value="([^"]+)"/i)?.[1] ||
+          termSel.match(/<option[^>]*value="([^"]+)"[^>]*selected/i)?.[1] ||
+          termSel.match(/<option[^>]*selected[^>]*>([^<]+)<\/option>/i)?.[1]?.trim();
+        if (detectedTermCode) {
+          const tm = detectedTermCode.match(/^(\d{4}-\d{4})-(\d+)$/);
+          if (tm) {
+            const nextTermName = `${tm[1]}学年 第${tm[2]}学期`;
+            setProfile((prev) => (prev.termName === nextTermName ? prev : { ...prev, termName: nextTermName }));
+          }
+        }
+
         const parsed = parseNjustQiangzhiHtml(res.html);
         if (parsed.courses.length > 0) {
           const diff = diffCourses(coursesRef.current, parsed.courses);
@@ -293,13 +309,14 @@ export default function App() {
   // Silent invisible background sync for timetable + exams + grades
   const runBackgroundSync = useCallback(
     async (silent = true) => {
-      if (isSyncing) return;
+      if (isSyncingRef.current) return;
       if (authSession?.authMode === 'demo') {
         if (!silent) {
           showToast('当前为游客演示模式', '请使用南理工学号密码登录后同步真实教务数据');
         }
         return;
       }
+      isSyncingRef.current = true;
       setIsSyncing(true);
       lastBgCheckRef.current = Date.now();
       try {
@@ -326,6 +343,7 @@ export default function App() {
             });
             if (!silent) {
               setReauthError(null);
+              setReauthNeedWebView(false);
               setReauthPassword('');
               setShowReauthModal(true);
             }
@@ -351,10 +369,11 @@ export default function App() {
           );
         }
       } finally {
+        isSyncingRef.current = false;
         setIsSyncing(false);
       }
     },
-    [isSyncing, authSession, applySyncedPayload, appendLog, showToast]
+    [authSession, applySyncedPayload, appendLog, showToast]
   );
 
   const handleQuickReauthSubmit = async (e: React.FormEvent) => {
@@ -366,6 +385,7 @@ export default function App() {
     }
     setReauthSubmitting(true);
     setReauthError(null);
+    setReauthNeedWebView(false);
     try {
       let res: NjustSyncResult;
       if (isNativeAndroid()) {
@@ -383,6 +403,7 @@ export default function App() {
       }
 
       if (!res.success) {
+        setReauthNeedWebView(res.code === 'CAPTCHA_REQUIRED' && isNativeAndroid());
         setReauthError(res.message || '密码错误或认证失败，请重试');
         return;
       }
@@ -397,9 +418,37 @@ export default function App() {
     }
   };
 
-  // Automatic background sync: periodic interval + app foreground resume!
+  const handleQuickReauthWebView = async () => {
+    if (!isNativeAndroid()) return;
+    setReauthSubmitting(true);
+    setReauthError(null);
+    try {
+      const res = await NjustSyncPlugin.openPortalLogin({
+        url: 'https://bkjw.njust.edu.cn/njlgdx/',
+        title: '南理工教务官方验证',
+      });
+      if (res.success) {
+        setShowReauthModal(false);
+        setReauthPassword('');
+        setReauthNeedWebView(false);
+        await runBackgroundSync(false);
+      }
+    } finally {
+      setReauthSubmitting(false);
+    }
+  };
+
+  // Automatic background sync: cold launch + periodic interval + app foreground resume!
   useEffect(() => {
-    if (!authSession?.loggedIn || !settings.autoSyncEnabled) return;
+    if (!authSession?.loggedIn || authSession.authMode === 'demo' || !settings.autoSyncEnabled) return;
+
+    // Cold launch immediate background check (skipped right after fresh login which sets lastBgCheckRef)
+    let launchTimer: number | undefined;
+    if (lastBgCheckRef.current === 0) {
+      launchTimer = window.setTimeout(() => {
+        runBackgroundSync(true);
+      }, 650);
+    }
 
     const ms = Math.max(5, settings.syncIntervalMinutes) * 60 * 1000;
     const intervalId = window.setInterval(() => {
@@ -416,11 +465,14 @@ export default function App() {
     };
 
     document.addEventListener('visibilitychange', handleResume);
+    document.addEventListener('resume', handleResume);
     window.addEventListener('focus', handleResume);
 
     return () => {
+      if (launchTimer !== undefined) window.clearTimeout(launchTimer);
       window.clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleResume);
+      document.removeEventListener('resume', handleResume);
       window.removeEventListener('focus', handleResume);
     };
   }, [authSession, settings.autoSyncEnabled, settings.syncIntervalMinutes, runBackgroundSync]);
@@ -730,9 +782,20 @@ export default function App() {
                   </div>
 
                   {reauthError && (
-                    <div className="rounded-xl px-3 py-2 bg-rose-500/12 border border-rose-500/30 text-[11px] text-rose-600 flex items-start gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-500" />
-                      <span>{reauthError}</span>
+                    <div className="rounded-xl px-3 py-2 bg-rose-500/12 border border-rose-500/30 text-[11px] text-rose-600 space-y-2">
+                      <div className="flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-500" />
+                        <span>{reauthError}</span>
+                      </div>
+                      {reauthNeedWebView && isNativeAndroid() && (
+                        <button
+                          type="button"
+                          onClick={handleQuickReauthWebView}
+                          className="w-full py-2 rounded-lg bg-rose-500 text-white font-bold text-[11px]"
+                        >
+                          打开官方教务页面核验登录
+                        </button>
+                      )}
                     </div>
                   )}
 

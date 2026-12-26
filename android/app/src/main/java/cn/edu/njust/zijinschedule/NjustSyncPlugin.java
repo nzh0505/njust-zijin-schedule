@@ -365,10 +365,10 @@ public class NjustSyncPlugin extends Plugin {
 
         String activeTerm = extractActiveTerm(kbBody);
 
-        // 2. Fetch real exams (with Referer + fallback to xsksap_query's default selected term if empty)
+        // 2. Fetch real exams (with Referer + fallback to xsksap_query's default selected term if no exam dates found)
         try {
             String examsHtml = postExamsList(bkCookieStr, activeTerm);
-            if (!isValidExamsHtml(examsHtml) || !examsHtml.contains("</td>")) {
+            if (!isValidExamsHtml(examsHtml) || !hasExamRows(examsHtml)) {
                 String examQueryTerm = fetchExamQueryDefaultTerm(bkCookieStr);
                 if (examQueryTerm != null && !examQueryTerm.isEmpty() && !examQueryTerm.equals(activeTerm)) {
                     String retryExams = postExamsList(bkCookieStr, examQueryTerm);
@@ -468,6 +468,11 @@ public class NjustSyncPlugin extends Plugin {
         return "2026-2027-1";
     }
 
+    private boolean hasExamRows(String html) {
+        if (html == null || html.isEmpty()) return false;
+        return Pattern.compile("\\d{4}-\\d{2}-\\d{2}\\s+\\d{1,2}:\\d{2}").matcher(html).find();
+    }
+
     private boolean isValidExamsHtml(String html) {
         return html != null
                 && !html.isEmpty()
@@ -487,11 +492,17 @@ public class NjustSyncPlugin extends Plugin {
         try {
             cm.setAcceptCookie(true);
             for (Map.Entry<String, String> entry : idsCookies.entrySet()) {
-                // Keep 30-day Max-Age so Android WebView CookieManager does NOT drop CASTGC on app restart!
+                // Keep 30-day Max-Age on both root and /authserver so Android WebView CookieManager preserves CASTGC!
                 cm.setCookie(
                         "https://ids.njust.edu.cn",
                         entry.getKey() + "=" + entry.getValue() + "; Path=/; Max-Age=" + CASTGC_MAX_AGE_SECONDS + "; Secure"
                 );
+                if ("CASTGC".equalsIgnoreCase(entry.getKey())) {
+                    cm.setCookie(
+                            "https://ids.njust.edu.cn/authserver",
+                            entry.getKey() + "=" + entry.getValue() + "; Path=/authserver; Max-Age=" + CASTGC_MAX_AGE_SECONDS + "; Secure"
+                    );
+                }
             }
             cm.flush();
         } catch (Exception ignored) {
@@ -507,6 +518,10 @@ public class NjustSyncPlugin extends Plugin {
                 cm.setCookie(
                         "https://bkjw.njust.edu.cn",
                         entry.getKey() + "=" + entry.getValue() + "; Path=/; Max-Age=86400"
+                );
+                cm.setCookie(
+                        "https://bkjw.njust.edu.cn/njlgdx",
+                        entry.getKey() + "=" + entry.getValue() + "; Path=/njlgdx; Max-Age=86400"
                 );
             }
             cm.flush();
@@ -733,14 +748,16 @@ public class NjustSyncPlugin extends Plugin {
         if (call == null) return;
         JSObject ret = new JSObject();
         if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
-            // Sync WebView session cookies into SharedPreferences so subsequent silent refreshes persist
+            // Sync WebView session cookies (including /authserver CASTGC and /njlgdx JSESSIONID!) into SharedPreferences
             CookieManager cm = CookieManager.getInstance();
             Map<String, String> idsMap = new LinkedHashMap<>();
+            mergeCookieHeader(cm.getCookie("https://ids.njust.edu.cn/authserver/login"), idsMap);
             mergeCookieHeader(cm.getCookie("https://ids.njust.edu.cn"), idsMap);
             if (!idsMap.isEmpty()) {
                 persistIdsCookies(idsMap, cm);
             }
             Map<String, String> bkMap = new LinkedHashMap<>();
+            mergeCookieHeader(cm.getCookie("https://bkjw.njust.edu.cn/njlgdx/"), bkMap);
             mergeCookieHeader(cm.getCookie("https://bkjw.njust.edu.cn"), bkMap);
             if (!bkMap.isEmpty()) {
                 persistBkCookies(bkMap, cm);
@@ -767,8 +784,9 @@ public class NjustSyncPlugin extends Plugin {
                 String examsHtml = "";
                 String gradesHtml = "";
 
-                // 1. Try active BKJW cookies from SharedPreferences + WebView CookieManager
+                // 1. Try active BKJW cookies from SharedPreferences + WebView CookieManager (/njlgdx & root)
                 Map<String, String> bkMap = loadCookieMap(KEY_BK_COOKIES);
+                mergeCookieHeader(cm.getCookie("https://bkjw.njust.edu.cn/njlgdx/"), bkMap);
                 mergeCookieHeader(cm.getCookie("https://bkjw.njust.edu.cn"), bkMap);
                 if (!bkMap.isEmpty()) {
                     String[] fastData = fetchBkjwTriplet(buildCookieHeader(bkMap), targetUrl);
@@ -784,6 +802,7 @@ public class NjustSyncPlugin extends Plugin {
 
                 if (!allReady) {
                     Map<String, String> idsMap = loadCookieMap(KEY_IDS_COOKIES);
+                    mergeCookieHeader(cm.getCookie("https://ids.njust.edu.cn/authserver/login"), idsMap);
                     mergeCookieHeader(cm.getCookie("https://ids.njust.edu.cn"), idsMap);
                     if (!idsMap.isEmpty()) {
                         String[] refreshed = fetchBkjwDataViaCasSso(idsMap, cm, targetUrl);

@@ -105,7 +105,8 @@ function createNjustAuthMiddleware(): Plugin {
 
     if (exResp.status === 'fulfilled') {
       let exText = exResp.value;
-      if (!isValidExamsHtml(exText) || !exText.includes('</td>')) {
+      const hasExamDates = /\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/.test(exText);
+      if (!isValidExamsHtml(exText) || !hasExamDates) {
         try {
           const qRes = await fetch('https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_query', {
             redirect: 'manual',

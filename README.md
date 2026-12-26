@@ -2,7 +2,7 @@
 
 专为**南京理工大学**定制的高颜值手机查课表应用（React + TypeScript + Tailwind CSS + Capacitor Android），支持智慧理工统一身份认证后台直连、实时同步真实课表/考试/成绩、官方高清校园地图与 GPS 定位。
 
-## 核心功能（v2.1.0）
+## 核心功能（v2.1.1）
 
 - **智慧理工统一身份认证后台直连**
   - 启动页输入南理工学号与智慧理工密码，端侧原生引擎采用官方 AES-128-CBC 算法直连 `ids.njust.edu.cn` 完成认证（本地不保存明文密码，公网与校园网均可登录）。
@@ -22,7 +22,7 @@
 
 ## 安装包下载
 
-最新预编译 Android 安装包位于 [`release/NJUST-ZijinSchedule-v2.1.0.apk`](./release/NJUST-ZijinSchedule-v2.1.0.apk)。
+最新预编译 Android 安装包位于 [`release/NJUST-ZijinSchedule-v2.1.1.apk`](./release/NJUST-ZijinSchedule-v2.1.1.apk)。
 
 ## 本地开发与构建 APK
 
