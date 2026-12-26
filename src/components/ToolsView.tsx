@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
   BookOpen,
   Calendar,
@@ -30,7 +31,9 @@ interface ToolsViewProps {
   grades: GradeItem[];
   isSyncing: boolean;
   lastSyncTime: string;
+  sessionExpiredNotice?: boolean;
   onRefreshExams: () => void;
+  onOpenReauth?: () => void;
   onAddExam: (exam: ExamItem) => void;
   onDeleteExam: (id: string) => void;
   onAddTodo: (todo: TodoItem) => void;
@@ -52,7 +55,9 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   grades,
   isSyncing,
   lastSyncTime,
+  sessionExpiredNotice,
   onRefreshExams,
+  onOpenReauth,
   onAddExam,
   onDeleteExam,
   onAddTodo,
@@ -87,6 +92,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   const [gradeCredit, setGradeCredit] = useState('3.0');
   const [gradeScore, setGradeScore] = useState('90');
   const [gradeTerm, setGradeTerm] = useState('2026-2027-1');
+  const [selectedGradeTerm, setSelectedGradeTerm] = useState<string>('ALL');
 
   const sortedExams = useMemo(() => {
     const today = new Date();
@@ -94,13 +100,34 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
     return [...exams]
       .map((ex) => {
         const d = new Date(`${ex.date}T00:00:00`);
-        const daysLeft = Math.ceil((d.getTime() - today.getTime()) / 86400000);
+        const daysLeft = Number.isNaN(d.getTime())
+          ? 999
+          : Math.ceil((d.getTime() - today.getTime()) / 86400000);
         return { ...ex, daysLeft };
       })
-      .sort((a, b) => a.daysLeft - b.daysLeft);
+      .sort((a, b) => {
+        const aFuture = a.daysLeft >= 0;
+        const bFuture = b.daysLeft >= 0;
+        if (aFuture !== bFuture) return aFuture ? -1 : 1;
+        return aFuture ? a.daysLeft - b.daysLeft : b.daysLeft - a.daysLeft;
+      });
   }, [exams]);
 
-  const gpaStats = useMemo(() => calculateGpaStats(grades), [grades]);
+  const gradeTerms = useMemo(() => {
+    const set = new Set<string>();
+    grades.forEach((g) => {
+      if (g.term) set.add(g.term);
+    });
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [grades]);
+
+  const filteredGrades = useMemo(() => {
+    const base =
+      selectedGradeTerm === 'ALL' ? grades : grades.filter((g) => g.term === selectedGradeTerm);
+    return [...base].sort((a, b) => b.term.localeCompare(a.term));
+  }, [grades, selectedGradeTerm]);
+
+  const gpaStats = useMemo(() => calculateGpaStats(filteredGrades), [filteredGrades]);
   const completedTodoCount = todos.filter((t) => t.completed).length;
 
   const emptyRoomResults = useMemo(() => {
@@ -249,6 +276,24 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
               </div>
             </div>
 
+            {sessionExpiredNotice && (
+              <button
+                type="button"
+                onClick={onOpenReauth || onRefreshExams}
+                className="w-full rounded-2xl px-3.5 py-2.5 bg-amber-500/12 border border-amber-500/35 text-left flex items-center justify-between gap-2 active:scale-[0.99] transition"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 truncate">
+                    教务登录已过期，点此验证并立即拉取最新考试与成绩
+                  </span>
+                </div>
+                <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-lg bg-amber-500 text-white shrink-0">
+                  去验证
+                </span>
+              </button>
+            )}
+
             {sortedExams.length === 0 && (
               <div
                 className="rounded-3xl p-8 border text-center"
@@ -317,9 +362,18 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                         }`}
                       >
                         <div className="text-lg font-extrabold leading-none">
-                          {ex.daysLeft < 0 ? '已考' : ex.daysLeft}
+                          {ex.daysLeft < 0
+                            ? '已考'
+                            : ex.daysLeft === 0
+                              ? '今天'
+                              : ex.daysLeft === 1
+                                ? '明天'
+                                : ex.daysLeft}
                         </div>
-                        {ex.daysLeft >= 0 && <div className="text-[10px] mt-0.5 font-medium">天后</div>}
+                        {ex.daysLeft >= 2 && <div className="text-[10px] mt-0.5 font-medium">天后</div>}
+                        {(ex.daysLeft === 0 || ex.daysLeft === 1) && (
+                          <div className="text-[10px] mt-0.5 font-medium">即将开考</div>
+                        )}
                       </div>
                       <div className="flex items-center gap-1">
                         <button
@@ -471,13 +525,60 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
         {/* 3. GPA & GRADES */}
         {subTab === 'gpa' && (
           <>
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h2 className="text-sm font-bold" style={{ color: theme.textPrimary }}>
+                  成绩与绩点（{filteredGrades.length} 门）
+                </h2>
+                <p className="text-[11px] flex items-center gap-1.5" style={{ color: theme.textSecondary }}>
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+                  教务实时同步 · 更新于 {lastSyncTime}
+                </p>
+              </div>
+              <button
+                onClick={onRefreshExams}
+                disabled={isSyncing}
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 active:scale-95 transition shrink-0"
+                style={{
+                  backgroundColor: theme.cardBg,
+                  borderColor: theme.border,
+                  color: theme.primary,
+                }}
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                {isSyncing ? '刷新中' : '刷新成绩'}
+              </button>
+            </div>
+
+            {sessionExpiredNotice && (
+              <button
+                type="button"
+                onClick={onOpenReauth || onRefreshExams}
+                className="w-full rounded-2xl px-3.5 py-2.5 bg-amber-500/12 border border-amber-500/35 text-left flex items-center justify-between gap-2 active:scale-[0.99] transition"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                  <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 truncate">
+                    教务登录已过期，点此验证并立即刷新最新成绩单
+                  </span>
+                </div>
+                <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-lg bg-amber-500 text-white shrink-0">
+                  去验证
+                </span>
+              </button>
+            )}
+
             <div
               className="rounded-3xl p-5 text-white shadow-md relative overflow-hidden"
               style={{ background: theme.primaryGradient }}
             >
               <div className="flex items-center justify-between">
                 <div>
-                  <p className="text-xs text-white/80">南京理工大学标准 4.0 加权绩点</p>
+                  <p className="text-xs text-white/80">
+                    {selectedGradeTerm === 'ALL'
+                      ? '南京理工大学标准 4.0 加权绩点（全部学期）'
+                      : `${selectedGradeTerm} 学期 4.0 加权绩点`}
+                  </p>
                   <div className="text-4xl font-black tracking-tight mt-1">
                     {gpaStats.weightedGpa.toFixed(3)}
                   </div>
@@ -494,11 +595,34 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                   <div className="text-[10px] text-white/75">已修学分</div>
                 </div>
                 <div>
-                  <div className="text-sm font-bold">{grades.length} 门</div>
+                  <div className="text-sm font-bold">{filteredGrades.length} 门</div>
                   <div className="text-[10px] text-white/75">已录成绩</div>
                 </div>
               </div>
             </div>
+
+            {/* Term Filter Pills */}
+            {gradeTerms.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                {['ALL', ...gradeTerms].map((termKey) => {
+                  const active = selectedGradeTerm === termKey;
+                  return (
+                    <button
+                      key={termKey}
+                      onClick={() => setSelectedGradeTerm(termKey)}
+                      className="px-3 py-1.5 rounded-xl text-[11px] font-semibold shrink-0 border transition"
+                      style={
+                        active
+                          ? { background: theme.primaryGradient, borderColor: 'transparent', color: '#fff' }
+                          : { backgroundColor: theme.cardBg, borderColor: theme.border, color: theme.textSecondary }
+                      }
+                    >
+                      {termKey === 'ALL' ? '全部学期' : termKey}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Simulator form */}
             <form
@@ -544,9 +668,9 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
               </button>
             </form>
 
-            {/* Grades list */}
+            {/* Grades list (newest term first) */}
             <div className="space-y-2">
-              {grades.map((g) => {
+              {filteredGrades.map((g) => {
                 const gp = scoreToNjustGpa(g.score);
                 return (
                   <div

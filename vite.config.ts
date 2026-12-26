@@ -40,28 +40,113 @@ function createNjustAuthMiddleware(): Plugin {
     }
   };
 
-  const fetchBkjwAll = async () => {
+  const isValidExamsHtml = (html: string) =>
+    Boolean(html && !html.includes('pwdEncryptSalt') && (html.includes('考试时间') || html.includes('考场')));
+
+  const isValidGradesHtml = (html: string) =>
+    Boolean(html && !html.includes('pwdEncryptSalt') && (html.includes('开课学期') || html.includes('课程名称')));
+
+  const extractActiveTerm = (scheduleHtml: string) => {
+    const sel = scheduleHtml.match(/<select[^>]*name="xnxq01id"[^>]*>([\s\S]*?)<\/select>/i)?.[1] || '';
+    return (
+      sel.match(/<option[^>]*selected[^>]*value="([^"]+)"/i)?.[1] ||
+      sel.match(/<option[^>]*value="([^"]+)"[^>]*selected/i)?.[1] ||
+      sel.match(/<option[^>]*selected[^>]*>([^<]+)<\/option>/i)?.[1]?.trim() ||
+      '2026-2027-1'
+    );
+  };
+
+  const fetchTripletWithBkCookies = async () => {
     let scheduleHtml = '';
     let examsHtml = '';
     let gradesHtml = '';
+    if (liveBkCookies.size === 0) return { scheduleHtml, examsHtml, gradesHtml };
 
-    if (liveBkCookies.size > 0) {
-      const kbRes = await fetch('https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do', {
-        headers: { 'User-Agent': ua, Cookie: toHeader(liveBkCookies) },
+    const cookieHeader = toHeader(liveBkCookies);
+    const kbRes = await fetch('https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do', {
+      redirect: 'manual',
+      headers: { 'User-Agent': ua, Cookie: cookieHeader },
+    });
+    if (kbRes.status !== 200) return { scheduleHtml, examsHtml, gradesHtml };
+    const kbText = await kbRes.text();
+    if (!kbText.includes('kbtable')) return { scheduleHtml, examsHtml, gradesHtml };
+    scheduleHtml = kbText;
+
+    const activeTerm = extractActiveTerm(scheduleHtml);
+    const postExams = async (term: string) => {
+      const r = await fetch('https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_list', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': ua,
+          Cookie: cookieHeader,
+          Referer: 'https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_query',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        },
+        body: `xqlbmc=&xnxqid=${encodeURIComponent(term)}&xqlb=`,
       });
-      if (kbRes.ok) {
-        const text = await kbRes.text();
-        if (text.includes('kbtable')) scheduleHtml = text;
+      return r.status === 200 ? await r.text() : '';
+    };
+
+    const [exResp, grResp] = await Promise.allSettled([
+      postExams(activeTerm),
+      fetch('https://bkjw.njust.edu.cn/njlgdx/kscj/cjcx_list', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'User-Agent': ua,
+          Cookie: cookieHeader,
+          Referer: 'https://bkjw.njust.edu.cn/njlgdx/kscj/cjcx_query',
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        },
+        body: 'kksj=&kcxz=&kcmc=&xsfs=all',
+      }).then((r) => (r.status === 200 ? r.text() : '')),
+    ]);
+
+    if (exResp.status === 'fulfilled') {
+      let exText = exResp.value;
+      if (!isValidExamsHtml(exText) || !exText.includes('</td>')) {
+        try {
+          const qRes = await fetch('https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_query', {
+            redirect: 'manual',
+            headers: { 'User-Agent': ua, Cookie: cookieHeader },
+          });
+          if (qRes.status === 200) {
+            const qHtml = await qRes.text();
+            const qSel = qHtml.match(/<select[^>]*name="xnxqid"[^>]*>([\s\S]*?)<\/select>/i)?.[1] || '';
+            const qTerm =
+              qSel.match(/<option[^>]*selected[^>]*value="([^"]+)"/i)?.[1] ||
+              qSel.match(/<option[^>]*value="([^"]+)"[^>]*selected/i)?.[1] ||
+              qSel.match(/<option[^>]*selected[^>]*>([^<]+)<\/option>/i)?.[1]?.trim();
+            if (qTerm && qTerm !== activeTerm) {
+              exText = await postExams(qTerm);
+            }
+          }
+        } catch {
+          // ignore fallback error
+        }
       }
+      if (isValidExamsHtml(exText)) examsHtml = exText;
     }
 
-    if (!scheduleHtml && liveIdsCookies.size > 0) {
+    if (grResp.status === 'fulfilled' && isValidGradesHtml(grResp.value)) {
+      gradesHtml = grResp.value;
+    }
+
+    return { scheduleHtml, examsHtml, gradesHtml };
+  };
+
+  const fetchBkjwAll = async () => {
+    let { scheduleHtml, examsHtml, gradesHtml } = await fetchTripletWithBkCookies();
+
+    const allReady = Boolean(scheduleHtml && isValidExamsHtml(examsHtml) && isValidGradesHtml(gradesHtml));
+    if (!allReady && liveIdsCookies.size > 0) {
       liveBkCookies.clear();
       let curUrl: string | null =
         'https://ids.njust.edu.cn/authserver/login?service=' +
         encodeURIComponent('https://bkjw.njust.edu.cn/njlgdx/indexsso.jsp');
 
-      for (let hop = 0; hop < 10 && curUrl; hop++) {
+      for (let hop = 0; hop < 12 && curUrl; hop++) {
         const host = new URL(curUrl).hostname;
         const cookieStr = host === 'ids.njust.edu.cn' ? toHeader(liveIdsCookies) : toHeader(liveBkCookies);
         const rh = await fetch(curUrl, {
@@ -80,45 +165,11 @@ function createNjustAuthMiddleware(): Plugin {
       }
 
       if (liveBkCookies.size > 0) {
-        const kbRes = await fetch('https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do', {
-          headers: { 'User-Agent': ua, Cookie: toHeader(liveBkCookies) },
-        });
-        if (kbRes.ok) {
-          const text = await kbRes.text();
-          if (text.includes('kbtable')) scheduleHtml = text;
-        }
+        const refreshed = await fetchTripletWithBkCookies();
+        if (refreshed.scheduleHtml) scheduleHtml = refreshed.scheduleHtml;
+        if (refreshed.examsHtml) examsHtml = refreshed.examsHtml;
+        if (refreshed.gradesHtml) gradesHtml = refreshed.gradesHtml;
       }
-    }
-
-    if (scheduleHtml && liveBkCookies.size > 0) {
-      const activeTerm =
-        scheduleHtml.match(/name="xnxq01id"[\s\S]*?<option[^>]*selected[^>]*value="([^"]+)"/i)?.[1] ||
-        scheduleHtml.match(/name="xnxq01id"[\s\S]*?<option[^>]*selected[^>]*>([^<]+)<\/option>/i)?.[1]?.trim() ||
-        '2026-2027-1';
-
-      const [exResp, grResp] = await Promise.allSettled([
-        fetch('https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_list', {
-          method: 'POST',
-          headers: {
-            'User-Agent': ua,
-            Cookie: toHeader(liveBkCookies),
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: `xqlbmc=&xnxqid=${encodeURIComponent(activeTerm)}&xqlb=`,
-        }),
-        fetch('https://bkjw.njust.edu.cn/njlgdx/kscj/cjcx_list', {
-          method: 'POST',
-          headers: {
-            'User-Agent': ua,
-            Cookie: toHeader(liveBkCookies),
-            'Content-Type': 'application/x-www-form-urlencoded',
-          },
-          body: 'kksj=&kcxz=&kcmc=&xsfs=all',
-        }),
-      ]);
-
-      if (exResp.status === 'fulfilled' && exResp.value.ok) examsHtml = await exResp.value.text();
-      if (grResp.status === 'fulfilled' && grResp.value.ok) gradesHtml = await grResp.value.text();
     }
 
     return { scheduleHtml, examsHtml, gradesHtml };
@@ -135,11 +186,19 @@ function createNjustAuthMiddleware(): Plugin {
       try {
         const { scheduleHtml, examsHtml, gradesHtml } = await fetchBkjwAll();
         if (scheduleHtml) {
-          return sendJson(200, { success: true, html: scheduleHtml, examsHtml, gradesHtml });
+          return sendJson(200, { success: true, code: 'OK', html: scheduleHtml, examsHtml, gradesHtml });
         }
-        return sendJson(200, { success: false, message: '暂无活跃教务会话，请重新登录后同步' });
+        return sendJson(200, {
+          success: false,
+          code: 'SESSION_EXPIRED',
+          message: '教务登录会话已过期，请重新验证智慧理工密码以同步最新课表、考试与成绩',
+        });
       } catch (err) {
-        return sendJson(200, { success: false, message: String(err) });
+        return sendJson(200, {
+          success: false,
+          code: 'NETWORK_UNREACHABLE',
+          message: `连接教务失败：${err instanceof Error ? err.message : String(err)}`,
+        });
       }
     }
 

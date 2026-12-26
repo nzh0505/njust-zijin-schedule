@@ -1,7 +1,9 @@
 package cn.edu.njust.zijinschedule;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.util.Base64;
 import android.webkit.CookieManager;
@@ -15,7 +17,10 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -25,6 +30,7 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +48,11 @@ public class NjustSyncPlugin extends Plugin {
 
     private static final String AES_CHARS = "ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678";
     private static final String UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+    private static final String PREF_NAME = "njust_zijin_session_store";
+    private static final String KEY_IDS_COOKIES = "ids_cookies_json";
+    private static final String KEY_BK_COOKIES = "bk_cookies_json";
+    private static final int CASTGC_MAX_AGE_SECONDS = 2592000; // 30 days (matches official IDS Max-Age)
+    private static final String DEFAULT_SCHEDULE_URL = "https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final SecureRandom secureRandom = new SecureRandom();
@@ -180,13 +191,10 @@ public class NjustSyncPlugin extends Plugin {
                 return result;
             }
 
-            // 4. Persist CASTGC & IDS cookies into Android WebView CookieManager
+            // 4. Persist 30-day CASTGC & IDS cookies in BOTH SharedPreferences and WebView CookieManager!
             CookieManager cm = CookieManager.getInstance();
             cm.setAcceptCookie(true);
-            for (Map.Entry<String, String> entry : idsCookies.entrySet()) {
-                cm.setCookie("https://ids.njust.edu.cn", entry.getKey() + "=" + entry.getValue() + "; Path=/");
-            }
-            cm.flush();
+            persistIdsCookies(idsCookies, cm);
 
             // 4b. Follow CAS ticket to ehall2.njust.edu.cn and fetch real student name & college
             String studentName = "";
@@ -242,7 +250,7 @@ public class NjustSyncPlugin extends Plugin {
             }
 
             // 5. Follow CAS SSO into https://bkjw.njust.edu.cn/njlgdx/indexsso.jsp and fetch REAL schedule, exams & grades!
-            String[] bkData = fetchBkjwDataViaCasSso(idsCookies, cm);
+            String[] bkData = fetchBkjwDataViaCasSso(idsCookies, cm, DEFAULT_SCHEDULE_URL);
             String scheduleHtml = bkData[0];
             String examsHtml = bkData[1];
             String gradesHtml = bkData[2];
@@ -259,9 +267,9 @@ public class NjustSyncPlugin extends Plugin {
             result.put("html", scheduleHtml);
             result.put("examsHtml", examsHtml);
             result.put("gradesHtml", gradesHtml);
-            result.put("url", "https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do");
+            result.put("url", DEFAULT_SCHEDULE_URL);
             result.put("message", scheduleHtml.contains("kbtable")
-                    ? (!studentName.isEmpty() ? studentName + "，已同步南理工真实课表与成绩" : "智慧理工认证成功，已同步实时课表")
+                    ? (!studentName.isEmpty() ? studentName + "，已同步南理工真实课表、考试与成绩" : "智慧理工认证成功，已同步实时教务数据")
                     : (!studentName.isEmpty() ? studentName + "，智慧理工认证成功" : "智慧理工统一身份认证成功"));
             return result;
         } catch (Exception e) {
@@ -277,107 +285,285 @@ public class NjustSyncPlugin extends Plugin {
      * https://bkjw.njust.edu.cn/njlgdx/indexsso.jsp (works on public internet!)
      * and fetches real xskb_list.do, xsksap_list (exams), and cjcx_list (grades).
      */
-    private String[] fetchBkjwDataViaCasSso(Map<String, String> idsCookies, CookieManager cm) {
-        String[] out = new String[]{"", "", ""};
-        try {
-            Map<String, String> bkCookies = new LinkedHashMap<>();
-            String curUrl = "https://ids.njust.edu.cn/authserver/login?service="
-                    + URLEncoder.encode("https://bkjw.njust.edu.cn/njlgdx/indexsso.jsp", "UTF-8");
+    private String[] fetchBkjwDataViaCasSso(
+            Map<String, String> idsCookies,
+            CookieManager cm,
+            String scheduleTargetUrl
+    ) throws IOException {
+        Map<String, String> bkCookies = new LinkedHashMap<>();
+        String curUrl = "https://ids.njust.edu.cn/authserver/login?service="
+                + URLEncoder.encode("https://bkjw.njust.edu.cn/njlgdx/indexsso.jsp", "UTF-8");
 
-            for (int hop = 0; hop < 10 && curUrl != null && !curUrl.isEmpty(); hop++) {
-                URL urlObj = new URL(curUrl);
-                String host = urlObj.getHost();
-                HttpURLConnection conn = (HttpURLConnection) urlObj.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(6000);
-                conn.setReadTimeout(8000);
-                conn.setRequestProperty("User-Agent", UA);
+        for (int hop = 0; hop < 12 && curUrl != null && !curUrl.isEmpty(); hop++) {
+            URL urlObj = new URL(curUrl);
+            String host = urlObj.getHost();
+            HttpURLConnection conn = (HttpURLConnection) urlObj.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(9000);
+            conn.setRequestProperty("User-Agent", UA);
 
-                if ("ids.njust.edu.cn".equalsIgnoreCase(host)) {
-                    if (!idsCookies.isEmpty()) conn.setRequestProperty("Cookie", buildCookieHeader(idsCookies));
-                } else {
-                    if (!bkCookies.isEmpty()) conn.setRequestProperty("Cookie", buildCookieHeader(bkCookies));
-                }
-
-                int code = conn.getResponseCode();
-                if ("ids.njust.edu.cn".equalsIgnoreCase(host)) {
-                    collectCookies(conn, idsCookies);
-                } else {
-                    collectCookies(conn, bkCookies);
-                }
-                String nextLoc = conn.getHeaderField("Location");
-                conn.disconnect();
-
-                if (code >= 300 && code < 400 && nextLoc != null) {
-                    curUrl = new URL(urlObj, nextLoc).toString();
-                } else {
-                    break;
-                }
+            if ("ids.njust.edu.cn".equalsIgnoreCase(host)) {
+                if (!idsCookies.isEmpty()) conn.setRequestProperty("Cookie", buildCookieHeader(idsCookies));
+            } else {
+                if (!bkCookies.isEmpty()) conn.setRequestProperty("Cookie", buildCookieHeader(bkCookies));
             }
 
-            if (bkCookies.isEmpty()) return out;
+            int code = conn.getResponseCode();
+            if ("ids.njust.edu.cn".equalsIgnoreCase(host)) {
+                collectCookies(conn, idsCookies);
+            } else {
+                collectCookies(conn, bkCookies);
+            }
+            String nextLoc = conn.getHeaderField("Location");
+            conn.disconnect();
 
-            String bkCookieStr = buildCookieHeader(bkCookies);
-            for (Map.Entry<String, String> entry : bkCookies.entrySet()) {
-                cm.setCookie("https://bkjw.njust.edu.cn", entry.getKey() + "=" + entry.getValue() + "; Path=/");
+            if (code >= 300 && code < 400 && nextLoc != null) {
+                curUrl = new URL(urlObj, nextLoc).toString();
+            } else {
+                break;
+            }
+        }
+
+        // Persist refreshed IDS cookies (if updated) and new BKJW cookies
+        if (!idsCookies.isEmpty()) {
+            persistIdsCookies(idsCookies, cm);
+        }
+        if (bkCookies.isEmpty()) {
+            return new String[]{"", "", ""};
+        }
+        persistBkCookies(bkCookies, cm);
+
+        return fetchBkjwTriplet(buildCookieHeader(bkCookies), scheduleTargetUrl);
+    }
+
+    /**
+     * Fetches schedule (xskb_list.do), exams (xsksap_list), and grades (cjcx_list)
+     * with an active bkjw.njust.edu.cn cookie header.
+     */
+    private String[] fetchBkjwTriplet(String bkCookieStr, String scheduleTargetUrl) throws IOException {
+        String[] out = new String[]{"", "", ""};
+        if (bkCookieStr == null || bkCookieStr.isEmpty()) return out;
+
+        // 1. Fetch real timetable (disable auto-redirect so expired sessions fail cleanly)
+        HttpURLConnection kbConn = (HttpURLConnection) new URL(scheduleTargetUrl).openConnection();
+        kbConn.setRequestMethod("GET");
+        kbConn.setInstanceFollowRedirects(false);
+        kbConn.setConnectTimeout(6000);
+        kbConn.setReadTimeout(9000);
+        kbConn.setRequestProperty("User-Agent", UA);
+        kbConn.setRequestProperty("Cookie", bkCookieStr);
+        int kbStatus = kbConn.getResponseCode();
+        String kbBody = kbStatus == 200 ? readStream(kbConn) : "";
+        kbConn.disconnect();
+
+        if (kbStatus != 200 || !kbBody.contains("kbtable")) {
+            return out;
+        }
+        out[0] = kbBody;
+
+        String activeTerm = extractActiveTerm(kbBody);
+
+        // 2. Fetch real exams (with Referer + fallback to xsksap_query's default selected term if empty)
+        try {
+            String examsHtml = postExamsList(bkCookieStr, activeTerm);
+            if (!isValidExamsHtml(examsHtml) || !examsHtml.contains("</td>")) {
+                String examQueryTerm = fetchExamQueryDefaultTerm(bkCookieStr);
+                if (examQueryTerm != null && !examQueryTerm.isEmpty() && !examQueryTerm.equals(activeTerm)) {
+                    String retryExams = postExamsList(bkCookieStr, examQueryTerm);
+                    if (isValidExamsHtml(retryExams)) {
+                        examsHtml = retryExams;
+                    }
+                }
+            }
+            if (isValidExamsHtml(examsHtml)) {
+                out[1] = examsHtml;
+            }
+        } catch (Exception ignored) {
+            // Best-effort; caller checks validity and may re-auth via CASTGC
+        }
+
+        // 3. Fetch real grades (with Referer)
+        try {
+            HttpURLConnection grConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/kscj/cjcx_list").openConnection();
+            grConn.setRequestMethod("POST");
+            grConn.setDoOutput(true);
+            grConn.setInstanceFollowRedirects(false);
+            grConn.setConnectTimeout(6000);
+            grConn.setReadTimeout(9000);
+            grConn.setRequestProperty("User-Agent", UA);
+            grConn.setRequestProperty("Cookie", bkCookieStr);
+            grConn.setRequestProperty("Referer", "https://bkjw.njust.edu.cn/njlgdx/kscj/cjcx_query");
+            grConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+            try (OutputStream os = grConn.getOutputStream()) {
+                os.write("kksj=&kcxz=&kcmc=&xsfs=all".getBytes(StandardCharsets.UTF_8));
+            }
+            int grStatus = grConn.getResponseCode();
+            String grBody = grStatus == 200 ? readStream(grConn) : "";
+            grConn.disconnect();
+            if (isValidGradesHtml(grBody)) {
+                out[2] = grBody;
+            }
+        } catch (Exception ignored) {
+            // Best-effort; caller checks validity and may re-auth via CASTGC
+        }
+
+        return out;
+    }
+
+    private String postExamsList(String bkCookieStr, String term) throws IOException {
+        HttpURLConnection exConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_list").openConnection();
+        exConn.setRequestMethod("POST");
+        exConn.setDoOutput(true);
+        exConn.setInstanceFollowRedirects(false);
+        exConn.setConnectTimeout(6000);
+        exConn.setReadTimeout(9000);
+        exConn.setRequestProperty("User-Agent", UA);
+        exConn.setRequestProperty("Cookie", bkCookieStr);
+        exConn.setRequestProperty("Referer", "https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_query");
+        exConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+        try (OutputStream os = exConn.getOutputStream()) {
+            os.write(("xqlbmc=&xnxqid=" + URLEncoder.encode(term, "UTF-8") + "&xqlb=").getBytes(StandardCharsets.UTF_8));
+        }
+        int exStatus = exConn.getResponseCode();
+        String exBody = exStatus == 200 ? readStream(exConn) : "";
+        exConn.disconnect();
+        return exBody;
+    }
+
+    private String fetchExamQueryDefaultTerm(String bkCookieStr) {
+        try {
+            HttpURLConnection qConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_query").openConnection();
+            qConn.setRequestMethod("GET");
+            qConn.setInstanceFollowRedirects(false);
+            qConn.setConnectTimeout(5000);
+            qConn.setReadTimeout(7000);
+            qConn.setRequestProperty("User-Agent", UA);
+            qConn.setRequestProperty("Cookie", bkCookieStr);
+            int code = qConn.getResponseCode();
+            String html = code == 200 ? readStream(qConn) : "";
+            qConn.disconnect();
+            String selectHtml = matchGroup(html, "<select[^>]*name=\"xnxqid\"[^>]*>(.*?)</select>");
+            if (selectHtml == null) return null;
+            String val = matchGroup(selectHtml, "<option[^>]*selected[^>]*value=\"([^\"]+)\"");
+            if (val == null) val = matchGroup(selectHtml, "<option[^>]*value=\"([^\"]+)\"[^>]*selected");
+            if (val == null) val = matchGroup(selectHtml, "<option[^>]*selected[^>]*>([^<]+)</option>");
+            return val != null ? val.trim() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String extractActiveTerm(String scheduleHtml) {
+        String selectHtml = matchGroup(scheduleHtml, "<select[^>]*name=\"xnxq01id\"[^>]*>(.*?)</select>");
+        if (selectHtml != null) {
+            String val = matchGroup(selectHtml, "<option[^>]*selected[^>]*value=\"([^\"]+)\"");
+            if (val == null) val = matchGroup(selectHtml, "<option[^>]*value=\"([^\"]+)\"[^>]*selected");
+            if (val == null) val = matchGroup(selectHtml, "<option[^>]*selected[^>]*>([^<]+)</option>");
+            if (val != null && !val.trim().isEmpty()) {
+                return val.trim();
+            }
+        }
+        return "2026-2027-1";
+    }
+
+    private boolean isValidExamsHtml(String html) {
+        return html != null
+                && !html.isEmpty()
+                && !html.contains("pwdEncryptSalt")
+                && (html.contains("考试时间") || html.contains("考场"));
+    }
+
+    private boolean isValidGradesHtml(String html) {
+        return html != null
+                && !html.isEmpty()
+                && !html.contains("pwdEncryptSalt")
+                && (html.contains("开课学期") || html.contains("课程名称"));
+    }
+
+    private void persistIdsCookies(Map<String, String> idsCookies, CookieManager cm) {
+        saveCookieMap(KEY_IDS_COOKIES, idsCookies);
+        try {
+            cm.setAcceptCookie(true);
+            for (Map.Entry<String, String> entry : idsCookies.entrySet()) {
+                // Keep 30-day Max-Age so Android WebView CookieManager does NOT drop CASTGC on app restart!
+                cm.setCookie(
+                        "https://ids.njust.edu.cn",
+                        entry.getKey() + "=" + entry.getValue() + "; Path=/; Max-Age=" + CASTGC_MAX_AGE_SECONDS + "; Secure"
+                );
             }
             cm.flush();
+        } catch (Exception ignored) {
+            // SharedPreferences remains authoritative fallback
+        }
+    }
 
-            // 1. Fetch real timetable
-            HttpURLConnection kbConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do").openConnection();
-            kbConn.setRequestMethod("GET");
-            kbConn.setConnectTimeout(6000);
-            kbConn.setReadTimeout(9000);
-            kbConn.setRequestProperty("User-Agent", UA);
-            kbConn.setRequestProperty("Cookie", bkCookieStr);
-            out[0] = readStream(kbConn);
-            kbConn.disconnect();
-
-            String activeTerm = matchGroup(out[0], "name=\"xnxq01id\"[\\s\\S]*?<option[^>]*selected[^>]*>([^<]+)</option>");
-            if (activeTerm == null || activeTerm.trim().isEmpty()) {
-                activeTerm = "2026-2027-1";
-            } else {
-                activeTerm = activeTerm.trim();
+    private void persistBkCookies(Map<String, String> bkCookies, CookieManager cm) {
+        saveCookieMap(KEY_BK_COOKIES, bkCookies);
+        try {
+            cm.setAcceptCookie(true);
+            for (Map.Entry<String, String> entry : bkCookies.entrySet()) {
+                cm.setCookie(
+                        "https://bkjw.njust.edu.cn",
+                        entry.getKey() + "=" + entry.getValue() + "; Path=/; Max-Age=86400"
+                );
             }
+            cm.flush();
+        } catch (Exception ignored) {
+            // SharedPreferences remains authoritative fallback
+        }
+    }
 
-            // 2. Fetch real exams
-            try {
-                HttpURLConnection exConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_list").openConnection();
-                exConn.setRequestMethod("POST");
-                exConn.setDoOutput(true);
-                exConn.setConnectTimeout(5000);
-                exConn.setReadTimeout(8000);
-                exConn.setRequestProperty("User-Agent", UA);
-                exConn.setRequestProperty("Cookie", bkCookieStr);
-                exConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                try (OutputStream os = exConn.getOutputStream()) {
-                    os.write(("xqlbmc=&xnxqid=" + URLEncoder.encode(activeTerm, "UTF-8") + "&xqlb=").getBytes(StandardCharsets.UTF_8));
+    private void saveCookieMap(String prefKey, Map<String, String> jar) {
+        try {
+            if (getContext() == null) return;
+            JSONObject obj = new JSONObject();
+            for (Map.Entry<String, String> e : jar.entrySet()) {
+                if (e.getKey() != null && !e.getKey().isEmpty() && e.getValue() != null) {
+                    obj.put(e.getKey(), e.getValue());
                 }
-                out[1] = readStream(exConn);
-                exConn.disconnect();
-            } catch (Exception ignored) {}
+            }
+            SharedPreferences sp = getContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            sp.edit().putString(prefKey, obj.toString()).apply();
+        } catch (Exception ignored) {
+            // ignore storage errors
+        }
+    }
 
-            // 3. Fetch real grades
-            try {
-                HttpURLConnection grConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/kscj/cjcx_list").openConnection();
-                grConn.setRequestMethod("POST");
-                grConn.setDoOutput(true);
-                grConn.setConnectTimeout(5000);
-                grConn.setReadTimeout(8000);
-                grConn.setRequestProperty("User-Agent", UA);
-                grConn.setRequestProperty("Cookie", bkCookieStr);
-                grConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                try (OutputStream os = grConn.getOutputStream()) {
-                    os.write("kksj=&kcxz=&kcmc=&xsfs=all".getBytes(StandardCharsets.UTF_8));
+    private Map<String, String> loadCookieMap(String prefKey) {
+        Map<String, String> map = new LinkedHashMap<>();
+        try {
+            if (getContext() == null) return map;
+            SharedPreferences sp = getContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE);
+            String raw = sp.getString(prefKey, null);
+            if (raw == null || raw.isEmpty()) return map;
+            JSONObject obj = new JSONObject(raw);
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String k = keys.next();
+                String v = obj.optString(k, "");
+                if (!v.isEmpty()) {
+                    map.put(k, v);
                 }
-                out[2] = readStream(grConn);
-                grConn.disconnect();
-            } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {
+            // ignore malformed cache
+        }
+        return map;
+    }
 
-            return out;
-        } catch (Exception e) {
-            return out;
+    private void mergeCookieHeader(String cookieStr, Map<String, String> target) {
+        if (cookieStr == null || cookieStr.isEmpty()) return;
+        for (String part : cookieStr.split(";")) {
+            int idx = part.indexOf('=');
+            if (idx > 0) {
+                String k = part.substring(0, idx).trim();
+                String v = part.substring(idx + 1).trim();
+                if (!k.isEmpty() && !v.isEmpty() && !target.containsKey(k)) {
+                    target.put(k, v);
+                }
+            }
         }
     }
 
@@ -472,7 +658,7 @@ public class NjustSyncPlugin extends Plugin {
 
     private String matchGroup(String text, String regex) {
         if (text == null) return null;
-        Matcher m = Pattern.compile(regex, Pattern.DOTALL).matcher(text);
+        Matcher m = Pattern.compile(regex, Pattern.DOTALL | Pattern.CASE_INSENSITIVE).matcher(text);
         return m.find() ? m.group(1) : null;
     }
 
@@ -521,6 +707,9 @@ public class NjustSyncPlugin extends Plugin {
 
     @PluginMethod
     public void clearSession(PluginCall call) {
+        if (getContext() != null) {
+            getContext().getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE).edit().clear().apply();
+        }
         CookieManager.getInstance().removeAllCookies(null);
         CookieManager.getInstance().flush();
         JSObject ret = new JSObject();
@@ -544,6 +733,19 @@ public class NjustSyncPlugin extends Plugin {
         if (call == null) return;
         JSObject ret = new JSObject();
         if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+            // Sync WebView session cookies into SharedPreferences so subsequent silent refreshes persist
+            CookieManager cm = CookieManager.getInstance();
+            Map<String, String> idsMap = new LinkedHashMap<>();
+            mergeCookieHeader(cm.getCookie("https://ids.njust.edu.cn"), idsMap);
+            if (!idsMap.isEmpty()) {
+                persistIdsCookies(idsMap, cm);
+            }
+            Map<String, String> bkMap = new LinkedHashMap<>();
+            mergeCookieHeader(cm.getCookie("https://bkjw.njust.edu.cn"), bkMap);
+            if (!bkMap.isEmpty()) {
+                persistBkCookies(bkMap, cm);
+            }
+
             ret.put("success", true);
             ret.put("html", result.getData().getStringExtra(NjustPortalActivity.RESULT_HTML));
             ret.put("url", result.getData().getStringExtra(NjustPortalActivity.RESULT_URL));
@@ -556,94 +758,61 @@ public class NjustSyncPlugin extends Plugin {
 
     @PluginMethod
     public void silentRefresh(PluginCall call) {
-        String targetUrl = call.getString("url", "https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do");
+        String targetUrl = call.getString("url", DEFAULT_SCHEDULE_URL);
         executor.execute(() -> {
             JSObject ret = new JSObject();
             try {
                 CookieManager cm = CookieManager.getInstance();
-                String bkCookies = cm.getCookie("https://bkjw.njust.edu.cn");
                 String scheduleHtml = "";
                 String examsHtml = "";
                 String gradesHtml = "";
 
-                if (bkCookies != null && !bkCookies.isEmpty()) {
-                    HttpURLConnection kbConn = (HttpURLConnection) new URL(targetUrl).openConnection();
-                    kbConn.setRequestMethod("GET");
-                    kbConn.setConnectTimeout(6000);
-                    kbConn.setReadTimeout(8000);
-                    kbConn.setRequestProperty("Cookie", bkCookies);
-                    kbConn.setRequestProperty("User-Agent", UA);
-                    scheduleHtml = readStream(kbConn);
-                    kbConn.disconnect();
+                // 1. Try active BKJW cookies from SharedPreferences + WebView CookieManager
+                Map<String, String> bkMap = loadCookieMap(KEY_BK_COOKIES);
+                mergeCookieHeader(cm.getCookie("https://bkjw.njust.edu.cn"), bkMap);
+                if (!bkMap.isEmpty()) {
+                    String[] fastData = fetchBkjwTriplet(buildCookieHeader(bkMap), targetUrl);
+                    scheduleHtml = fastData[0];
+                    examsHtml = fastData[1];
+                    gradesHtml = fastData[2];
                 }
 
-                // If bkjw session expired, silently re-establish via saved IDS CASTGC cookie!
-                if (!scheduleHtml.contains("kbtable")) {
-                    String idsCookieStr = cm.getCookie("https://ids.njust.edu.cn");
-                    if (idsCookieStr != null && !idsCookieStr.isEmpty()) {
-                        Map<String, String> idsMap = new LinkedHashMap<>();
-                        for (String part : idsCookieStr.split(";")) {
-                            int idx = part.indexOf('=');
-                            if (idx > 0) {
-                                idsMap.put(part.substring(0, idx).trim(), part.substring(idx + 1).trim());
-                            }
-                        }
-                        String[] refreshed = fetchBkjwDataViaCasSso(idsMap, cm);
-                        scheduleHtml = refreshed[0];
-                        examsHtml = refreshed[1];
-                        gradesHtml = refreshed[2];
+                // 2. If schedule, exams, or grades failed (e.g., bkjw session expired), silently re-SSO via persisted 30-day IDS CASTGC!
+                boolean allReady = scheduleHtml.contains("kbtable")
+                        && isValidExamsHtml(examsHtml)
+                        && isValidGradesHtml(gradesHtml);
+
+                if (!allReady) {
+                    Map<String, String> idsMap = loadCookieMap(KEY_IDS_COOKIES);
+                    mergeCookieHeader(cm.getCookie("https://ids.njust.edu.cn"), idsMap);
+                    if (!idsMap.isEmpty()) {
+                        String[] refreshed = fetchBkjwDataViaCasSso(idsMap, cm, targetUrl);
+                        if (refreshed[0].contains("kbtable")) scheduleHtml = refreshed[0];
+                        if (isValidExamsHtml(refreshed[1])) examsHtml = refreshed[1];
+                        if (isValidGradesHtml(refreshed[2])) gradesHtml = refreshed[2];
                     }
-                } else {
-                    String activeTerm = matchGroup(scheduleHtml, "name=\"xnxq01id\"[\\s\\S]*?<option[^>]*selected[^>]*>([^<]+)</option>");
-                    if (activeTerm == null || activeTerm.trim().isEmpty()) activeTerm = "2026-2027-1";
-                    else activeTerm = activeTerm.trim();
-
-                    try {
-                        HttpURLConnection exConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/xsks/xsksap_list").openConnection();
-                        exConn.setRequestMethod("POST");
-                        exConn.setDoOutput(true);
-                        exConn.setConnectTimeout(5000);
-                        exConn.setReadTimeout(8000);
-                        exConn.setRequestProperty("User-Agent", UA);
-                        exConn.setRequestProperty("Cookie", bkCookies);
-                        exConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                        try (OutputStream os = exConn.getOutputStream()) {
-                            os.write(("xqlbmc=&xnxqid=" + URLEncoder.encode(activeTerm, "UTF-8") + "&xqlb=").getBytes(StandardCharsets.UTF_8));
-                        }
-                        examsHtml = readStream(exConn);
-                        exConn.disconnect();
-                    } catch (Exception ignored) {}
-
-                    try {
-                        HttpURLConnection grConn = (HttpURLConnection) new URL("https://bkjw.njust.edu.cn/njlgdx/kscj/cjcx_list").openConnection();
-                        grConn.setRequestMethod("POST");
-                        grConn.setDoOutput(true);
-                        grConn.setConnectTimeout(5000);
-                        grConn.setReadTimeout(8000);
-                        grConn.setRequestProperty("User-Agent", UA);
-                        grConn.setRequestProperty("Cookie", bkCookies);
-                        grConn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                        try (OutputStream os = grConn.getOutputStream()) {
-                            os.write("kksj=&kcxz=&kcmc=&xsfs=all".getBytes(StandardCharsets.UTF_8));
-                        }
-                        gradesHtml = readStream(grConn);
-                        grConn.disconnect();
-                    } catch (Exception ignored) {}
                 }
 
                 if (scheduleHtml.contains("kbtable")) {
                     ret.put("success", true);
+                    ret.put("code", "OK");
                     ret.put("html", scheduleHtml);
                     ret.put("examsHtml", examsHtml);
                     ret.put("gradesHtml", gradesHtml);
                     ret.put("url", targetUrl);
                 } else {
                     ret.put("success", false);
-                    ret.put("message", "教务会话已过期，请重新登录");
+                    ret.put("code", "SESSION_EXPIRED");
+                    ret.put("message", "教务登录会话已过期，请重新验证智慧理工密码以同步最新课表、考试与成绩");
                 }
+            } catch (IOException ioe) {
+                ret.put("success", false);
+                ret.put("code", "NETWORK_UNREACHABLE");
+                ret.put("message", "网络连接异常，暂时无法访问南理工教务系统：" + ioe.getMessage());
             } catch (Exception e) {
                 ret.put("success", false);
-                ret.put("message", e.getMessage());
+                ret.put("code", "NETWORK_UNREACHABLE");
+                ret.put("message", "同步异常：" + e.getMessage());
             }
             call.resolve(ret);
         });

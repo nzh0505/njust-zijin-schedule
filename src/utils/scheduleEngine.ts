@@ -553,27 +553,56 @@ export function parseNjustExamsHtml(html: string): ExamItem[] {
   if (!html) return exams;
   try {
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    const rows = Array.from(doc.querySelectorAll('table tr'));
+    const tables = Array.from(doc.querySelectorAll('table'));
+    const targetTable =
+      tables.find((t) => (t.textContent || '').includes('考试时间') || (t.textContent || '').includes('考场')) ||
+      tables[tables.length - 1];
+    if (!targetTable) return exams;
+
+    let idxName = 3;
+    let idxTime = 4;
+    let idxRoom = 5;
+    let idxSeat = 6;
+
+    const headerCells = Array.from(targetTable.querySelectorAll('tr th')).map((th) =>
+      (th.textContent || '').replace(/\s+/g, '').trim()
+    );
+    if (headerCells.length >= 6) {
+      const fName = headerCells.findIndex((h) => h.includes('课程名称'));
+      const fTime = headerCells.findIndex((h) => h.includes('考试时间'));
+      const fRoom = headerCells.findIndex((h) => h.includes('考场'));
+      const fSeat = headerCells.findIndex((h) => h.includes('座位'));
+      if (fName >= 0) idxName = fName;
+      if (fTime >= 0) idxTime = fTime;
+      if (fRoom >= 0) idxRoom = fRoom;
+      if (fSeat >= 0) idxSeat = fSeat;
+    }
+
+    const rows = Array.from(targetTable.querySelectorAll('tr'));
     rows.forEach((tr, idx) => {
       const tds = Array.from(tr.querySelectorAll('td')).map((td) =>
         (td.textContent || '').replace(/\s+/g, ' ').trim()
       );
       if (tds.length < 6) return;
-      const courseName = tds[3];
-      const timeStr = tds[4]; // e.g. "2026-11-18 19:00~21:00"
-      const location = tds[5] || '待公布';
-      const seat = tds[6] || undefined;
-      if (!courseName || courseName.includes('未查询到')) return;
+      const courseName = tds[idxName] || '';
+      const timeStr = tds[idxTime] || ''; // e.g. "2026-12-27 08:30~10:30"
+      const location = tds[idxRoom] || '待公布';
+      const seat = tds[idxSeat] || undefined;
+      if (!courseName || courseName === '课程名称' || courseName.includes('未查询到')) return;
 
-      const m = timeStr.match(/(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})\s*[~-]\s*(\d{2}:\d{2})/);
+      const m = timeStr.match(/(\d{4}-\d{2}-\d{2})\s+(\d{1,2}:\d{2})\s*[~～\-—至]\s*(\d{1,2}:\d{2})/);
+      const padClock = (t: string) => {
+        const [h, min] = t.split(':');
+        return `${h.padStart(2, '0')}:${min}`;
+      };
       exams.push({
         id: `real-ex-${idx}-${courseName}`,
         courseName,
         date: m ? m[1] : timeStr.slice(0, 10) || '待定',
-        startTime: m ? m[2] : '08:30',
-        endTime: m ? m[3] : '10:30',
+        startTime: m ? padClock(m[2]) : '08:30',
+        endTime: m ? padClock(m[3]) : '10:30',
         location,
-        seat: seat ? `${seat}号` : undefined,
+        seat: seat ? (seat.endsWith('号') ? seat : `${seat}号`) : undefined,
         type: '期末考试',
       });
     });
@@ -620,18 +649,46 @@ export function parseNjustGradesHtml(html: string): GradeItem[] {
   if (!html) return grades;
   try {
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    const rows = Array.from(doc.querySelectorAll('table tr'));
+    const tables = Array.from(doc.querySelectorAll('table'));
+    const targetTable =
+      tables.find((t) => (t.textContent || '').includes('开课学期') && (t.textContent || '').includes('学分')) ||
+      tables[tables.length - 1];
+    if (!targetTable) return grades;
+
+    let idxTerm = 1;
+    let idxName = 3;
+    let idxScore = 4;
+    let idxCredit = 6;
+    let idxAttr = 9;
+
+    const headerCells = Array.from(targetTable.querySelectorAll('tr th')).map((th) =>
+      (th.textContent || '').replace(/\s+/g, '').trim()
+    );
+    if (headerCells.length >= 7) {
+      const fTerm = headerCells.findIndex((h) => h.includes('开课学期'));
+      const fName = headerCells.findIndex((h) => h.includes('课程名称'));
+      const fScore = headerCells.findIndex((h) => h === '成绩' || h === '总成绩');
+      const fCredit = headerCells.findIndex((h) => h.includes('学分'));
+      const fAttr = headerCells.findIndex((h) => h.includes('课程属性'));
+      if (fTerm >= 0) idxTerm = fTerm;
+      if (fName >= 0) idxName = fName;
+      if (fScore >= 0) idxScore = fScore;
+      if (fCredit >= 0) idxCredit = fCredit;
+      if (fAttr >= 0) idxAttr = fAttr;
+    }
+
+    const rows = Array.from(targetTable.querySelectorAll('tr'));
     rows.forEach((tr, idx) => {
       const tds = Array.from(tr.querySelectorAll('td')).map((td) =>
         (td.textContent || '').replace(/\s+/g, ' ').trim()
       );
       if (tds.length < 7) return;
-      const term = tds[1];
-      const courseName = tds[3];
-      const rawScore = tds[4];
-      const credit = parseFloat(tds[6]);
-      const attr = tds[9] || '';
-      if (!courseName || !rawScore || Number.isNaN(credit)) return;
+      const term = tds[idxTerm] || '';
+      const courseName = tds[idxName] || '';
+      const rawScore = tds[idxScore] || '';
+      const credit = parseFloat(tds[idxCredit] || '');
+      const attr = tds[idxAttr] || '';
+      if (!courseName || courseName === '课程名称' || !rawScore || Number.isNaN(credit)) return;
 
       const { score, scoreLabel } = parseGradeScore(rawScore);
       const category: GradeItem['category'] = attr.includes('选')
@@ -650,6 +707,9 @@ export function parseNjustGradesHtml(html: string): GradeItem[] {
         category,
       });
     });
+
+    // Sort newest semester first so newly published grades appear right at the top
+    grades.sort((a, b) => b.term.localeCompare(a.term));
   } catch {
     // ignore parse failure
   }

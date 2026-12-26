@@ -1,9 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CalendarDays,
   Compass,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
   MapPin,
   User,
+  X,
 } from 'lucide-react';
 import {
   AppSettings,
@@ -42,6 +48,7 @@ import {
 import {
   isNativeAndroid,
   NjustSyncPlugin,
+  NjustSyncResult,
   sendScheduleAlertNotification,
   syncStatusBarTheme,
 } from './utils/nativeBridge';
@@ -118,11 +125,21 @@ export default function App() {
   const [focusedLandmarkId, setFocusedLandmarkId] = useState<string | null>(null);
   const [focusedRoomLabel, setFocusedRoomLabel] = useState<string | null>(null);
 
+  // Session expiration & quick in-place re-auth modal
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState(false);
+  const [showReauthModal, setShowReauthModal] = useState(false);
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [showReauthPassword, setShowReauthPassword] = useState(false);
+  const [reauthSubmitting, setReauthSubmitting] = useState(false);
+  const [reauthError, setReauthError] = useState<string | null>(null);
+
   const lastBgCheckRef = useRef<number>(0);
   const coursesRef = useRef<Course[]>(courses);
   coursesRef.current = courses;
   const examsRef = useRef<ExamItem[]>(exams);
   examsRef.current = exams;
+  const gradesRef = useRef<GradeItem[]>(grades);
+  gradesRef.current = grades;
 
   const theme = THEMES[settings.theme] || THEMES.zijin;
   const periods: PeriodTime[] =
@@ -172,104 +189,213 @@ export default function App() {
     setLastSyncTime(formatNowHHMM());
   }, []);
 
+  const applySyncedPayload = useCallback(
+    async (
+      res: NjustSyncResult,
+      source: SyncLogEntry['source'],
+      silent: boolean
+    ) => {
+      const changeMsgs: string[] = [];
+      let latestCourseCount = coursesRef.current.length;
+      let latestExamCount = examsRef.current.length;
+      let latestGradeCount = gradesRef.current.length;
+
+      if (res.html && res.html.includes('kbtable')) {
+        const parsed = parseNjustQiangzhiHtml(res.html);
+        if (parsed.courses.length > 0) {
+          const diff = diffCourses(coursesRef.current, parsed.courses);
+          latestCourseCount = diff.mergedCourses.length;
+          if (diff.hasChanges) {
+            setCourses(diff.mergedCourses);
+            const details = [
+              ...diff.changed.map((c) => `${c.after.name}：${c.reason}`),
+              ...diff.added.map((a) => `新增：${a.name} @ ${a.location}`),
+            ];
+            changeMsgs.push(details[0] || `课表更新 ${diff.changed.length + diff.added.length} 处`);
+          }
+        }
+      }
+
+      // Real-time exam sync (preserving manually added custom exams!)
+      if (res.examsHtml) {
+        const incomingRealExams = parseNjustExamsHtml(res.examsHtml);
+        const customManualExams = examsRef.current.filter((e) => !e.id.startsWith('real-ex-'));
+        const prevRealExams = examsRef.current.filter((e) => e.id.startsWith('real-ex-'));
+        const prevRealKeySet = new Set(
+          prevRealExams.map((e) => `${e.courseName}|${e.date}|${e.startTime}|${e.endTime}|${e.location}|${e.seat || ''}`)
+        );
+        const newlyPublished = incomingRealExams.filter(
+          (e) => !prevRealKeySet.has(`${e.courseName}|${e.date}|${e.startTime}|${e.endTime}|${e.location}|${e.seat || ''}`)
+        );
+        const nextExams = [...incomingRealExams, ...customManualExams];
+        latestExamCount = nextExams.length;
+        setExams(nextExams);
+        if (newlyPublished.length === 1) {
+          changeMsgs.push(
+            `考试更新：${newlyPublished[0].courseName}（${newlyPublished[0].date} ${newlyPublished[0].location}）`
+          );
+        } else if (newlyPublished.length > 1) {
+          changeMsgs.push(`新增/更新 ${newlyPublished.length} 场考试（${newlyPublished[0].courseName} 等）`);
+        }
+      }
+
+      // Real-time grades sync (preserving manually added simulated grades!)
+      if (res.gradesHtml) {
+        const incomingRealGrades = parseNjustGradesHtml(res.gradesHtml);
+        const customManualGrades = gradesRef.current.filter((g) => !g.id.startsWith('real-g-'));
+        const prevRealGrades = gradesRef.current.filter((g) => g.id.startsWith('real-g-'));
+        const prevGradeKeySet = new Set(
+          prevRealGrades.map((g) => `${g.term}|${g.courseName}|${g.scoreLabel || g.score}|${g.credit}`)
+        );
+        const newlyPublishedGrades = incomingRealGrades.filter(
+          (g) => !prevGradeKeySet.has(`${g.term}|${g.courseName}|${g.scoreLabel || g.score}|${g.credit}`)
+        );
+        if (incomingRealGrades.length > 0 || prevRealGrades.length > 0) {
+          const nextGrades = [...incomingRealGrades, ...customManualGrades];
+          latestGradeCount = nextGrades.length;
+          setGrades(nextGrades);
+        }
+        if (newlyPublishedGrades.length === 1) {
+          const g = newlyPublishedGrades[0];
+          changeMsgs.push(`新成绩：${g.courseName}（${g.scoreLabel ? g.scoreLabel : `${g.score}分`}）`);
+        } else if (newlyPublishedGrades.length > 1) {
+          const g = newlyPublishedGrades[0];
+          changeMsgs.push(`更新 ${newlyPublishedGrades.length} 门成绩（${g.courseName} 等）`);
+        }
+      }
+
+      setSessionExpiredNotice(false);
+
+      if (changeMsgs.length > 0) {
+        const summary = changeMsgs.join('；');
+        setRecentChangeBanner(summary);
+        appendLog({ source, status: 'changed', summary, details: changeMsgs });
+        await sendScheduleAlertNotification('南理工教务实时更新', summary);
+        showToast('教务数据已同步更新', summary);
+        return;
+      }
+
+      appendLog({
+        source,
+        status: 'success',
+        summary: `同步校验完成（${latestCourseCount} 节课程 · ${latestExamCount} 场考试 · ${latestGradeCount} 门成绩均为最新）`,
+      });
+      if (!silent) {
+        showToast(
+          '教务数据已是最新',
+          `已实时核验 ${latestCourseCount} 节课程 · ${latestExamCount} 场考试 · ${latestGradeCount} 门成绩`
+        );
+      }
+    },
+    [appendLog, showToast]
+  );
+
   // Silent invisible background sync for timetable + exams + grades
   const runBackgroundSync = useCallback(
     async (silent = true) => {
       if (isSyncing) return;
+      if (authSession?.authMode === 'demo') {
+        if (!silent) {
+          showToast('当前为游客演示模式', '请使用南理工学号密码登录后同步真实教务数据');
+        }
+        return;
+      }
       setIsSyncing(true);
       lastBgCheckRef.current = Date.now();
       try {
-        let res: {
-          success: boolean;
-          html?: string;
-          examsHtml?: string;
-          gradesHtml?: string;
-          message?: string;
-        } = { success: false };
+        let res: NjustSyncResult = { success: false, code: 'SESSION_EXPIRED', message: '暂无活跃教务会话' };
 
         if (isNativeAndroid()) {
           res = await NjustSyncPlugin.silentRefresh({
             url: 'https://bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do',
           });
-        } else if (authSession?.authMode === 'njust-direct') {
-          const resp = await fetch('/api/njust-refresh', { method: 'POST' });
-          res = await resp.json();
         } else {
-          await new Promise((r) => setTimeout(r, 380));
+          const resp = await fetch('/api/njust-refresh', { method: 'POST' });
+          res = (await resp.json()) as NjustSyncResult;
         }
 
-        const changeMsgs: string[] = [];
-
-        if (res.success && res.html && res.html.includes('kbtable')) {
-          const parsed = parseNjustQiangzhiHtml(res.html);
-          if (parsed.courses.length > 0) {
-            const diff = diffCourses(coursesRef.current, parsed.courses);
-            if (diff.hasChanges) {
-              setCourses(diff.mergedCourses);
-              const details = [
-                ...diff.changed.map((c) => `${c.after.name}：${c.reason}`),
-                ...diff.added.map((a) => `新增：${a.name} @ ${a.location}`),
-              ];
-              changeMsgs.push(details[0] || `课表更新 ${diff.changed.length + diff.added.length} 处`);
+        if (!res.success) {
+          const isExpired =
+            res.code === 'SESSION_EXPIRED' || (res.message || '').includes('过期') || (res.message || '').includes('会话');
+          if (isExpired) {
+            setSessionExpiredNotice(true);
+            appendLog({
+              source: '自动轮询检查',
+              status: 'info',
+              summary: '教务登录会话已失效，需重新验证智慧理工密码以拉取最新数据',
+            });
+            if (!silent) {
+              setReauthError(null);
+              setReauthPassword('');
+              setShowReauthModal(true);
+            }
+          } else {
+            appendLog({
+              source: '自动轮询检查',
+              status: 'info',
+              summary: res.message || '暂时无法连接南理工教务系统',
+            });
+            if (!silent) {
+              showToast('教务同步失败', res.message || '请检查手机网络连接后重试');
             }
           }
-        }
-
-        // Real-time exam sync (preserving manually added custom exams!)
-        if (res.success && res.examsHtml) {
-          const incomingRealExams = parseNjustExamsHtml(res.examsHtml);
-          const customManualExams = examsRef.current.filter((e) => !e.id.startsWith('real-ex-'));
-          const prevRealKeySet = new Set(
-            examsRef.current
-              .filter((e) => e.id.startsWith('real-ex-'))
-              .map((e) => `${e.courseName}|${e.date}|${e.location}|${e.seat || ''}`)
-          );
-          const newlyPublished = incomingRealExams.filter(
-            (e) => !prevRealKeySet.has(`${e.courseName}|${e.date}|${e.location}|${e.seat || ''}`)
-          );
-          setExams([...incomingRealExams, ...customManualExams]);
-          if (newlyPublished.length > 0) {
-            changeMsgs.push(
-              `教务更新考试：${newlyPublished[0].courseName}（${newlyPublished[0].date} ${newlyPublished[0].location}）`
-            );
-          }
-        }
-
-        // Real-time grades sync
-        if (res.success && res.gradesHtml) {
-          const incomingGrades = parseNjustGradesHtml(res.gradesHtml);
-          if (incomingGrades.length > 0) {
-            setGrades(incomingGrades);
-          }
-        }
-
-        if (changeMsgs.length > 0) {
-          const summary = changeMsgs.join('；');
-          setRecentChangeBanner(summary);
-          appendLog({ source: '自动轮询检查', status: 'changed', summary, details: changeMsgs });
-          await sendScheduleAlertNotification('南理工课表/考试实时更新', summary);
-          showToast('教务数据已自动更新', summary);
           return;
         }
 
-        appendLog({
-          source: '自动轮询检查',
-          status: 'success',
-          summary: `后台静默校准完成（第 ${currentRealWeek} 周课表与考试均为最新）`,
-        });
+        await applySyncedPayload(res, '自动轮询检查', silent);
+      } catch (err) {
         if (!silent) {
-          showToast('课表与考试均为最新', `已完成第 ${currentRealWeek} 周教务实时校验`);
-        }
-      } catch {
-        if (!silent) {
-          showToast('同步提示', '当前离线或会话已过期，已保留本地最新数据');
+          showToast(
+            '教务同步失败',
+            err instanceof Error ? err.message : '当前网络异常，已保留本地最新数据'
+          );
         }
       } finally {
         setIsSyncing(false);
       }
     },
-    [isSyncing, authSession, currentRealWeek, appendLog, showToast]
+    [isSyncing, authSession, applySyncedPayload, appendLog, showToast]
   );
+
+  const handleQuickReauthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const sid = (authSession?.studentId || profile.studentId || '').trim();
+    if (!sid || !reauthPassword) {
+      setReauthError('请输入智慧理工统一身份认证密码');
+      return;
+    }
+    setReauthSubmitting(true);
+    setReauthError(null);
+    try {
+      let res: NjustSyncResult;
+      if (isNativeAndroid()) {
+        res = await NjustSyncPlugin.loginWithCredentials({
+          studentId: sid,
+          password: reauthPassword,
+        });
+      } else {
+        const resp = await fetch('/api/njust-auth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ studentId: sid, password: reauthPassword }),
+        });
+        res = (await resp.json()) as NjustSyncResult;
+      }
+
+      if (!res.success) {
+        setReauthError(res.message || '密码错误或认证失败，请重试');
+        return;
+      }
+
+      setReauthPassword('');
+      setShowReauthModal(false);
+      await applySyncedPayload(res, '自动轮询检查', false);
+    } catch (err) {
+      setReauthError(`认证连接异常：${err instanceof Error ? err.message : '请检查网络'}`);
+    } finally {
+      setReauthSubmitting(false);
+    }
+  };
 
   // Automatic background sync: periodic interval + app foreground resume!
   useEffect(() => {
@@ -331,6 +457,7 @@ export default function App() {
       // Strip any default demo todo IDs (td-1..td-4) while preserving user-added todos
       setTodos((prev) => prev.filter((t) => !/^td-[1-4]$/.test(t.id)));
     }
+    setSessionExpiredNotice(false);
     setActiveTab('schedule');
     lastBgCheckRef.current = Date.now();
     appendLog({
@@ -487,7 +614,13 @@ export default function App() {
                   grades={grades}
                   isSyncing={isSyncing}
                   lastSyncTime={lastSyncTime}
+                  sessionExpiredNotice={sessionExpiredNotice}
                   onRefreshExams={() => runBackgroundSync(false)}
+                  onOpenReauth={() => {
+                    setReauthError(null);
+                    setReauthPassword('');
+                    setShowReauthModal(true);
+                  }}
                   onAddExam={(ex) => setExams((prev) => [...prev, ex])}
                   onDeleteExam={(id) => setExams((prev) => prev.filter((e) => e.id !== id))}
                   onAddTodo={(td) => setTodos((prev) => [td, ...prev])}
@@ -532,6 +665,95 @@ export default function App() {
                 />
               )}
             </main>
+
+            {/* Quick In-Place Re-Auth Modal when CASTGC expires */}
+            {showReauthModal && (
+              <div
+                className="fixed inset-0 z-[65] bg-black/55 backdrop-blur-xs flex items-center justify-center p-5"
+                onClick={() => !reauthSubmitting && setShowReauthModal(false)}
+              >
+                <form
+                  onSubmit={handleQuickReauthSubmit}
+                  onClick={(e) => e.stopPropagation()}
+                  className="w-full max-w-sm rounded-3xl p-5 shadow-2xl border space-y-3.5 animate-slide-up"
+                  style={{ backgroundColor: theme.cardBg, borderColor: theme.border }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h3 className="text-base font-bold" style={{ color: theme.textPrimary }}>
+                        教务会话已过期 · 快速验证
+                      </h3>
+                      <p className="text-[11px] mt-0.5 leading-relaxed" style={{ color: theme.textSecondary }}>
+                        学号 {authSession?.studentId || profile.studentId}，验证后自动保存 30 天免登会话并立即同步最新课表、考试与成绩
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={reauthSubmitting}
+                      onClick={() => setShowReauthModal(false)}
+                      className="p-1.5 rounded-full"
+                      style={{ backgroundColor: theme.surfaceBg, color: theme.textSecondary }}
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="relative">
+                    <Lock
+                      className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2"
+                      style={{ color: theme.textSecondary }}
+                    />
+                    <input
+                      type={showReauthPassword ? 'text' : 'password'}
+                      autoFocus
+                      value={reauthPassword}
+                      onChange={(e) => {
+                        setReauthPassword(e.target.value);
+                        if (reauthError) setReauthError(null);
+                      }}
+                      placeholder="请输入智慧理工密码"
+                      className="w-full pl-10 pr-10 py-3 rounded-2xl border text-sm outline-none focus:ring-2 focus:ring-purple-500/35"
+                      style={{
+                        backgroundColor: theme.surfaceBg,
+                        borderColor: reauthError ? '#F43F5E' : theme.border,
+                        color: theme.textPrimary,
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowReauthPassword((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 p-1"
+                      style={{ color: theme.textSecondary }}
+                    >
+                      {showReauthPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+
+                  {reauthError && (
+                    <div className="rounded-xl px-3 py-2 bg-rose-500/12 border border-rose-500/30 text-[11px] text-rose-600 flex items-start gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-500" />
+                      <span>{reauthError}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={reauthSubmitting}
+                    className="w-full py-3 rounded-2xl text-xs font-bold text-white shadow-md flex items-center justify-center gap-2 disabled:opacity-75"
+                    style={{ background: theme.primaryGradient }}
+                  >
+                    {reauthSubmitting ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        正在同步最新教务数据...
+                      </>
+                    ) : (
+                      '验证并立即同步'
+                    )}
+                  </button>
+                </form>
+              </div>
+            )}
 
             {/* Clean 4-Tab Bottom Glassmorphic Navigation Bar */}
             <nav

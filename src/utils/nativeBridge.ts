@@ -5,7 +5,7 @@ import { StatusBar, Style } from '@capacitor/status-bar';
 export interface NjustSyncResult {
   success: boolean;
   cancelled?: boolean;
-  code?: 'OK' | 'EMPTY_FIELDS' | 'INVALID_CREDENTIALS' | 'CAPTCHA_REQUIRED' | 'NETWORK_UNREACHABLE';
+  code?: 'OK' | 'EMPTY_FIELDS' | 'INVALID_CREDENTIALS' | 'CAPTCHA_REQUIRED' | 'NETWORK_UNREACHABLE' | 'SESSION_EXPIRED';
   studentId?: string;
   studentName?: string;
   college?: string;
